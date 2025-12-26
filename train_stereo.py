@@ -285,7 +285,7 @@ def train(args):
                     else:
                         # Supervised validation
                         results = validate_things(model_without_ddp, args.valid_iters, args.scale_iters)
-                        logger.write_dict(results)
+                    logger.write_dict(results)
                     
                     model.train()
                     if not args.distributed: model_without_ddp.freeze_bn()
