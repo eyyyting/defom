@@ -20,9 +20,15 @@ from core.utils.augmentor import DispAugmentor, SparseDispAugmentor
 
 
 class StereoDataset(data.Dataset):
-    def __init__(self, aug_params=None, sparse=False, reader=None, is_eval=False, is_test=False):
+    def __init__(self, aug_params=None, sparse=False, reader=None, is_eval=False, is_test=False, use_gt=True):
+        """
+        use_gt controls whether disparity/valid are read from disk.
+        When False (unsupervised), placeholders are generated so the
+        training loop can run with photometric/consistency losses.
+        """
         self.augmentor = None
         self.sparse = sparse
+        self.use_gt = use_gt
         if aug_params is not None and "crop_size" in aug_params:
             if sparse:
                 self.augmentor = SparseDispAugmentor(**aug_params)
@@ -42,6 +48,42 @@ class StereoDataset(data.Dataset):
 
         # number of copies of the datasets
         self.v = 1
+
+    def train_val_split(self, val_ratio=0.2, seed=42, split='train'):
+        """
+        Split dataset into train/val by 4:1 ratio (val_ratio=0.2).
+        Returns a new dataset with the appropriate subset of data.
+        
+        Args:
+            val_ratio: Ratio of validation samples (default 0.2 = 1/5)
+            seed: Random seed for reproducibility (default 42)
+            split: 'train' or 'val'
+        """
+        n_samples = len(self.image_list)
+        if n_samples == 0:
+            return self
+            
+        # Generate indices with fixed seed
+        state = np.random.get_state()
+        np.random.seed(seed)
+        indices = np.random.permutation(n_samples)
+        np.random.set_state(state)
+        
+        n_val = int(n_samples * val_ratio)
+        if split == 'val':
+            selected_indices = indices[:n_val]
+        else:  # train
+            selected_indices = indices[n_val:]
+        
+        # Create filtered lists
+        new_image_list = [self.image_list[i] for i in selected_indices]
+        new_disparity_list = [self.disparity_list[i] for i in selected_indices] if self.disparity_list else []
+        
+        self.image_list = new_image_list
+        self.disparity_list = new_disparity_list
+        
+        logging.info(f"Split {split}: {len(self.image_list)} samples (from {n_samples} total, val_ratio={val_ratio}, seed={seed})")
+        return self
 
     def __getitem__(self, index):
 
@@ -71,34 +113,44 @@ class StereoDataset(data.Dataset):
         index = index % (len(self.image_list)*self.v)
         index = index % len(self.image_list)
 
-        if not self.is_eval and len(self.disparity_list[index]) > 1 and np.random.rand() > 0.5:
-            disp = self.disparity_reader(self.disparity_list[index][1])
-            if isinstance(disp, tuple):
-                disp, valid = disp
+        if self.use_gt:
+            # Supervised branch: read disparity and optional right-to-left swap
+            if not self.is_eval and len(self.disparity_list[index]) > 1 and np.random.rand() > 0.5:
+                disp = self.disparity_reader(self.disparity_list[index][1])
+                if isinstance(disp, tuple):
+                    disp, valid = disp
+                else:
+                    valid = disp < 1024
+                img1 = frame_utils.read_gen(self.image_list[index][1])
+                img2 = frame_utils.read_gen(self.image_list[index][0])
+
+                img1 = np.array(img1).astype(np.uint8)[:, ::-1]
+                img2 = np.array(img2).astype(np.uint8)[:, ::-1]
+                disp = np.array(disp).astype(np.float32)[:, ::-1]
+                valid = np.array(valid).astype(np.bool_)[:, ::-1]
+
             else:
-                valid = disp < 1024
-            img1 = frame_utils.read_gen(self.image_list[index][1])
-            img2 = frame_utils.read_gen(self.image_list[index][0])
+                disp = self.disparity_reader(self.disparity_list[index][0])
+                if isinstance(disp, tuple):
+                    disp, valid = disp
+                else:
+                    valid = disp < 1024
 
-            img1 = np.array(img1).astype(np.uint8)[:, ::-1]
-            img2 = np.array(img2).astype(np.uint8)[:, ::-1]
-            disp = np.array(disp).astype(np.float32)[:, ::-1]
-            valid = np.array(valid).astype(np.bool_)[:, ::-1]
+                img1 = frame_utils.read_gen(self.image_list[index][0])
+                img2 = frame_utils.read_gen(self.image_list[index][1])
 
+                img1 = np.array(img1).astype(np.uint8)
+                img2 = np.array(img2).astype(np.uint8)
+                disp = np.array(disp).astype(np.float32)
+                valid = np.array(valid).astype(np.bool_)
         else:
-            disp = self.disparity_reader(self.disparity_list[index][0])
-            if isinstance(disp, tuple):
-                disp, valid = disp
-            else:
-                valid = disp < 1024
-
+            # Unsupervised branch: only load images, synthesize placeholder disp/valid
             img1 = frame_utils.read_gen(self.image_list[index][0])
             img2 = frame_utils.read_gen(self.image_list[index][1])
-
             img1 = np.array(img1).astype(np.uint8)
             img2 = np.array(img2).astype(np.uint8)
-            disp = np.array(disp).astype(np.float32)
-            valid = np.array(valid).astype(np.bool_)
+            disp = np.zeros(img1.shape[:2], dtype=np.float32)
+            valid = np.ones_like(disp, dtype=np.bool_)
 
         # grayscale images
         if len(img1.shape) == 2:
@@ -120,9 +172,25 @@ class StereoDataset(data.Dataset):
         if self.sparse:
             valid = torch.from_numpy(valid[..., np.newaxis].astype(np.bool_).copy()).permute(2, 0, 1)
         else:
-            valid = disp < 512
+            if self.use_gt:
+                valid = disp < 512
+            else:
+                valid = torch.ones_like(disp, dtype=torch.bool)
 
-        return {"img1": img1, "img2": img2, "disp": disp, "valid": valid, "imageL_file": self.image_list[index][0], "disp_file": self.disparity_list[index][0]}
+        sample = {
+            "img1": img1,
+            "img2": img2,
+            "disp": disp,
+            "valid": valid,
+            "imageL_file": self.image_list[index][0],
+        }
+
+    # 只有在 supervised 时才提供 disp_file
+        if self.use_gt and len(self.disparity_list) > 0:
+            sample["disp_file"] = self.disparity_list[index][0]
+
+        return sample
+
 
     def __mul__(self, v):
         self.v = v
@@ -132,9 +200,30 @@ class StereoDataset(data.Dataset):
         return len(self.image_list)*self.v
 
 
+class UnsupervisedStereo(StereoDataset):
+    """Image-only stereo dataset (no disparity GT). Expects left/right folders under root with matching names."""
+    def __init__(self, aug_params=None, root='./datasets/Unsupervised', left_folder='left', right_folder='right'):
+        super().__init__(aug_params, sparse=False, use_gt=False)
+        assert os.path.exists(root), f"Unsupervised root not found: {root}"
+
+        left_images = []
+        for ext in ["png", "jpg", "jpeg"]:
+            left_images.extend(glob(osp.join(root, left_folder, f'*.{ext}')))
+        left_images = sorted(left_images)
+
+        for img1 in left_images:
+            candidate = img1.replace(os.sep + left_folder + os.sep, os.sep + right_folder + os.sep)
+            if not os.path.exists(candidate):
+                logging.warning(f"Skip unmatched right image for {img1}")
+                continue
+            self.image_list += [[img1, candidate]]
+            self.disparity_list += [[]]
+        logging.info(f"Added {len(self.image_list)} unsupervised stereo pairs from {root}")
+
+
 class SceneFlowDatasets(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/SceneFlow/', dstype='frames_cleanpass', things_test=False):
-        super(SceneFlowDatasets, self).__init__(aug_params, is_eval=things_test)
+    def __init__(self, aug_params=None, root='./datasets/SceneFlow/', dstype='frames_cleanpass', things_test=False, use_gt=True):
+        super(SceneFlowDatasets, self).__init__(aug_params, is_eval=things_test, use_gt=use_gt)
         self.root = root
         self.dstype = dstype
 
@@ -196,8 +285,8 @@ class SceneFlowDatasets(StereoDataset):
 
 
 class ETH3D(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/ETH3D', split='training', is_eval=False, is_test=False):
-        super(ETH3D, self).__init__(aug_params, sparse=True, is_eval=is_eval, is_test=is_test)
+    def __init__(self, aug_params=None, root='./datasets/ETH3D', split='training', is_eval=False, is_test=False, use_gt=True):
+        super(ETH3D, self).__init__(aug_params, sparse=True, is_eval=is_eval, is_test=is_test, use_gt=use_gt)
 
         image1_list = sorted(glob(osp.join(root, f'two_view_{split}/*/im0.png')))
         image2_list = sorted(glob(osp.join(root, f'two_view_{split}/*/im1.png')))
@@ -210,8 +299,15 @@ class ETH3D(StereoDataset):
 
 
 class KITTI(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/KITTI', split='15', image_set='training', is_eval=False, is_test=False):
-        super(KITTI, self).__init__(aug_params, sparse=True, reader=frame_utils.readDispKITTI, is_eval=is_eval, is_test=is_test)
+    def __init__(self, aug_params=None, root='./datasets/KITTI', split='15', image_set='training', is_eval=False, is_test=False, use_gt=True,
+                 train_val_split=None, val_ratio=0.2, split_seed=42):
+        """
+        Args:
+            train_val_split: None (use all data), 'train' (train split), or 'val' (validation split)
+            val_ratio: Ratio for validation (default 0.2 = 4:1 split)
+            split_seed: Random seed for reproducible split (default 42)
+        """
+        super(KITTI, self).__init__(aug_params, sparse=True, reader=frame_utils.readDispKITTI, is_eval=is_eval, is_test=is_test, use_gt=use_gt)
         assert split in ["12", "15"]
         root = root + split
         assert os.path.exists(root)
@@ -232,11 +328,15 @@ class KITTI(StereoDataset):
         for idx, (img1, img2, disp) in enumerate(zip(image1_list, image2_list, disp_list)):
             self.image_list += [[img1, img2]]
             self.disparity_list += [[disp]]
+        
+        # Apply train/val split if requested
+        if train_val_split is not None:
+            self.train_val_split(val_ratio=val_ratio, seed=split_seed, split=train_val_split)
 
 
 class Middlebury(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/Middlebury', split='F', image_set='training', is_eval=False, is_test=False):
-        super(Middlebury, self).__init__(aug_params, sparse=True, reader=frame_utils.readDispMiddlebury, is_eval=is_eval, is_test=is_test)
+    def __init__(self, aug_params=None, root='./datasets/Middlebury', split='F', image_set='training', is_eval=False, is_test=False, use_gt=True):
+        super(Middlebury, self).__init__(aug_params, sparse=True, reader=frame_utils.readDispMiddlebury, is_eval=is_eval, is_test=is_test, use_gt=use_gt)
         assert os.path.exists(root)
         assert split in ["F", "H", "Q", "2005", "2006", "2014", "2021"]
         assert image_set in ["training", "test"]
@@ -295,8 +395,8 @@ class Middlebury(StereoDataset):
 
 
 class SintelStereo(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/SintelStereo'):
-        super().__init__(aug_params, reader=frame_utils.readDispSintelStereo)
+    def __init__(self, aug_params=None, root='./datasets/SintelStereo', use_gt=True):
+        super().__init__(aug_params, reader=frame_utils.readDispSintelStereo, use_gt=use_gt)
 
         image1_list = sorted(glob(osp.join(root, 'training/*_left/*/frame_*.png')))
         image2_list = sorted(glob(osp.join(root, 'training/*_right/*/frame_*.png')))
@@ -309,8 +409,8 @@ class SintelStereo(StereoDataset):
 
 
 class FallingThings(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/FallingThings'):
-        super().__init__(aug_params, reader=frame_utils.readDispFallingThings)
+    def __init__(self, aug_params=None, root='./datasets/FallingThings', use_gt=True):
+        super().__init__(aug_params, reader=frame_utils.readDispFallingThings, use_gt=use_gt)
         assert os.path.exists(root)
 
         image1_list = sorted(glob(osp.join(root, 'fat/single/*/*/*.left.jpg'))) + \
@@ -324,8 +424,8 @@ class FallingThings(StereoDataset):
 
 
 class TartanAir(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/TartanAir'):
-        super().__init__(aug_params, reader=frame_utils.readDispTartanAir)
+    def __init__(self, aug_params=None, root='./datasets/TartanAir', use_gt=True):
+        super().__init__(aug_params, reader=frame_utils.readDispTartanAir, use_gt=use_gt)
         assert os.path.exists(root)
 
         image1_list = sorted(glob(osp.join(root, '*/*/*/*/image_left/*_left.png')))
@@ -338,8 +438,8 @@ class TartanAir(StereoDataset):
 
 
 class CarlaHighres(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/HRVS/carla-highres'):
-        super().__init__(aug_params)
+    def __init__(self, aug_params=None, root='./datasets/HRVS/carla-highres', use_gt=True):
+        super().__init__(aug_params, use_gt=use_gt)
         assert os.path.exists(root)
 
         image1_list = sorted(glob(osp.join(root, 'trainingF/*/im0.png')))
@@ -353,8 +453,8 @@ class CarlaHighres(StereoDataset):
 
 
 class InStereo2K(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/InStereo2K', split='training'):
-        super(InStereo2K, self).__init__(aug_params, sparse=True, reader=frame_utils.readDispInStereo2K, is_eval=split!="training")
+    def __init__(self, aug_params=None, root='./datasets/InStereo2K', split='training', use_gt=True):
+        super(InStereo2K, self).__init__(aug_params, sparse=True, reader=frame_utils.readDispInStereo2K, is_eval=split!="training", use_gt=use_gt)
         if split == "training":
             image1_list = sorted(glob(osp.join(root, 'part*/*/left.png')))
         else:
@@ -369,8 +469,8 @@ class InStereo2K(StereoDataset):
 
 
 class CreStereo(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/CreStereo'):
-        super(CreStereo, self).__init__(aug_params, reader=frame_utils.readDispCreStereo)
+    def __init__(self, aug_params=None, root='./datasets/CreStereo', use_gt=True):
+        super(CreStereo, self).__init__(aug_params, reader=frame_utils.readDispCreStereo, use_gt=use_gt)
 
         image1_list = sorted(glob(osp.join(root, '*/*_left.jpg')))
         image2_list = [e.replace('left', 'right') for e in image1_list]
@@ -382,8 +482,8 @@ class CreStereo(StereoDataset):
 
 
 class IRS(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/IRSDataset'):
-        super().__init__(aug_params)
+    def __init__(self, aug_params=None, root='./datasets/IRSDataset', use_gt=True):
+        super().__init__(aug_params, use_gt=use_gt)
         image1_list = sorted(glob(osp.join(root, '*/*/l_*.png')))
         image2_list = sorted(glob(osp.join(root, '*/*/r_*.png')))
         disp_list = sorted(glob(osp.join(root, '*/*/d_*.pfm')))
@@ -397,8 +497,8 @@ class IRS(StereoDataset):
 
 
 class Booster(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/Booster_Dataset', split='train', is_eval=False, is_test=False):
-        super().__init__(aug_params, sparse=True, reader=frame_utils.readDispBooster, is_eval=is_eval, is_test=is_test)
+    def __init__(self, aug_params=None, root='./datasets/Booster_Dataset', split='train', is_eval=False, is_test=False, use_gt=True):
+        super().__init__(aug_params, sparse=True, reader=frame_utils.readDispBooster, is_eval=is_eval, is_test=is_test, use_gt=use_gt)
         assert os.path.exists(root)
 
         folder_list = sorted(glob(osp.join(root, split+'/balanced/*')))
@@ -417,8 +517,8 @@ class Booster(StereoDataset):
 
 
 class ThreeDKenBurns(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/3dkenburns'):
-        super().__init__(aug_params, reader=frame_utils.readDisp3DKenBurns)
+    def __init__(self, aug_params=None, root='./datasets/3dkenburns', use_gt=True):
+        super().__init__(aug_params, reader=frame_utils.readDisp3DKenBurns, use_gt=use_gt)
 
         image1_list = sorted(glob(osp.join(root, '*/*l-image.png')))
         image2_list = sorted(glob(osp.join(root, '*/*r-image.png')))
@@ -432,8 +532,15 @@ class ThreeDKenBurns(StereoDataset):
 
 
 class VKITTI2(StereoDataset):
-    def __init__(self, aug_params=None, root='./datasets/VKITTI2'):
-        super().__init__(aug_params, reader=frame_utils.readDispVKITTI2)
+    def __init__(self, aug_params=None, root='./datasets/VKITTI2', use_gt=True,
+                 train_val_split=None, val_ratio=0.2, split_seed=42):
+        """
+        Args:
+            train_val_split: None (use all data), 'train' (train split), or 'val' (validation split)
+            val_ratio: Ratio for validation (default 0.2 = 4:1 split)
+            split_seed: Random seed for reproducible split (default 42)
+        """
+        super().__init__(aug_params, reader=frame_utils.readDispVKITTI2, use_gt=use_gt)
 
         image1_list = sorted(glob(osp.join(root, 'Scene*/*/frames/rgb/Camera_0/rgb_*.jpg')))
         image2_list = sorted(glob(osp.join(root, 'Scene*/*/frames/rgb/Camera_1/rgb_*.jpg')))
@@ -444,6 +551,10 @@ class VKITTI2(StereoDataset):
         for img1, img2, disp1, disp2 in zip(image1_list, image2_list, disp1_list, disp2_list):
             self.image_list += [[img1, img2]]
             self.disparity_list += [[disp1, disp2]]
+        
+        # Apply train/val split if requested
+        if train_val_split is not None:
+            self.train_val_split(val_ratio=val_ratio, seed=split_seed, split=train_val_split)
 
 
 def fetch_dataloader(args):
@@ -459,52 +570,57 @@ def fetch_dataloader(args):
         aug_params["do_flip"] = args.do_flip
 
     assert len(args.train_datasets)  == len(args.train_folds)
+    use_gt = not getattr(args, "unsupervised", False)
 
     train_dataset = None
     for fold, dataset_name in zip(args.train_folds, args.train_datasets):
         if dataset_name.startswith("middlebury_"):
-            new_dataset = Middlebury(aug_params, split=dataset_name.replace('middlebury_','')) * fold
+            new_dataset = Middlebury(aug_params, split=dataset_name.replace('middlebury_',''), use_gt=use_gt) * fold
         elif dataset_name == 'sceneflow':
-            clean_dataset = SceneFlowDatasets(aug_params, dstype='frames_cleanpass')
-            final_dataset = SceneFlowDatasets(aug_params, dstype='frames_finalpass')
+            clean_dataset = SceneFlowDatasets(aug_params, dstype='frames_cleanpass', use_gt=use_gt)
+            final_dataset = SceneFlowDatasets(aug_params, dstype='frames_finalpass', use_gt=use_gt)
             new_dataset = clean_dataset*fold+final_dataset*fold
             logging.info(f"Adding {len(new_dataset)} samples from SceneFlow")
         elif 'kitti1' in dataset_name:
-            new_dataset = KITTI(aug_params, split=dataset_name[-2:], image_set='training') * fold
+            new_dataset = KITTI(aug_params, split=dataset_name[-2:], image_set='training', use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from KITTI"+dataset_name[-2:])
         elif 'eth3d' in dataset_name:
-            new_dataset = ETH3D(aug_params, split='training') * fold
+            new_dataset = ETH3D(aug_params, split='training', use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from ETH3D")
         elif dataset_name == 'sintel_stereo':
-            new_dataset = SintelStereo(aug_params) * fold
+            new_dataset = SintelStereo(aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from Sintel Stereo")
         elif dataset_name == 'falling_things':
-            new_dataset = FallingThings(aug_params)*fold
+            new_dataset = FallingThings(aug_params, use_gt=use_gt)*fold
             logging.info(f"Adding {len(new_dataset)} samples from FallingThings")
         elif dataset_name.startswith('tartan_air'):
-            new_dataset = TartanAir(aug_params) * fold
+            new_dataset = TartanAir(aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from Tartain Air")
         elif dataset_name.startswith('carla_highres'):
-            new_dataset = CarlaHighres(aug_params) * fold
+            new_dataset = CarlaHighres(aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from Carla Highres")
         elif dataset_name.startswith('irs'):
-            new_dataset = IRS(aug_params) * fold
+            new_dataset = IRS(aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from IRS")
         elif dataset_name.startswith('crestereo'):
-            new_dataset = CreStereo(aug_params) * fold
+            new_dataset = CreStereo(aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from CreStereo")
         elif dataset_name.startswith('instereo2k'):
-            new_dataset = InStereo2K(aug_params) * fold
+            new_dataset = InStereo2K(aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from InStereo2K")
         elif dataset_name.startswith('booster'):
-            new_dataset = Booster(aug_params) * fold
+            new_dataset = Booster(aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from Booster")
         elif dataset_name.startswith('3dkenburns'):
-            new_dataset = ThreeDKenBurns(aug_params) * fold
+            new_dataset = ThreeDKenBurns(aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from 3D Ken Burns")
         elif dataset_name.startswith('vkitti2'):
-            new_dataset = VKITTI2(aug_params) * fold
+            new_dataset = VKITTI2(aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from VKITTI2")
+        elif dataset_name.startswith('unsupervised') or dataset_name.startswith('unsup'):
+            root = getattr(args, "unsup_root", "./datasets/Unsupervised")
+            new_dataset = UnsupervisedStereo(aug_params=aug_params, root=root) * fold
+            logging.info(f"Adding {len(new_dataset)} samples from unsupervised root {root}")
 
         train_dataset = new_dataset if train_dataset is None else train_dataset + new_dataset
 
@@ -515,8 +631,14 @@ def fetch_dataloader(args):
     return train_loader
 
 
-def fetch_dataset(args):
-    """ Create the dataset for the corresponding training set """
+def fetch_dataset(args, split_mode='train'):
+    """ 
+    Create the dataset for the corresponding training/validation set.
+    
+    Args:
+        args: Training arguments
+        split_mode: 'train', 'val', or None (for no splitting)
+    """
 
     aug_params = {'crop_size': args.image_size, 'min_scale': args.spatial_scale[0], 
                   'max_scale': args.spatial_scale[1], 'do_flip': False, 'yjitter': not args.noyjitter}
@@ -527,57 +649,84 @@ def fetch_dataset(args):
     if hasattr(args, "do_flip") and args.do_flip is not None:
         aug_params["do_flip"] = args.do_flip
 
-    assert len(args.train_datasets)  == len(args.train_folds)
+    # For validation, disable augmentation except crop
+    if split_mode == 'val':
+        val_aug_params = {'crop_size': args.image_size, 'min_scale': 0.0, 
+                          'max_scale': 0.0, 'do_flip': False, 'yjitter': False}
+    else:
+        val_aug_params = None
+
+    assert len(args.train_datasets) == len(args.train_folds)
+    use_gt = not getattr(args, "unsupervised", False)
+    
+    # Get split parameters
+    val_ratio = getattr(args, 'val_ratio', 0.2)
+    split_seed = getattr(args, 'split_seed', 42)
+    enable_split = getattr(args, 'enable_train_val_split', False)
+    
+    # Determine train_val_split parameter
+    train_val_split = split_mode if enable_split else None
+    current_aug_params = val_aug_params if split_mode == 'val' else aug_params
 
     train_dataset = None
     for fold, dataset_name in zip(args.train_folds, args.train_datasets):
         if dataset_name.startswith("middlebury_"):
-            new_dataset = Middlebury(aug_params, split=dataset_name.replace('middlebury_', '')) * fold
+            new_dataset = Middlebury(current_aug_params, split=dataset_name.replace('middlebury_', ''), use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from {dataset_name}")
         elif 'eth3d' in dataset_name:
-            new_dataset = ETH3D(aug_params, split='training') * fold
+            new_dataset = ETH3D(current_aug_params, split='training', use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from ETH3D")
         elif 'kitti1' in dataset_name:
-            new_dataset = KITTI(aug_params, split=dataset_name[-2:], image_set='training') * fold
-            logging.info(f"Adding {len(new_dataset)} samples from KITTI"+dataset_name[-2:])
+            new_dataset = KITTI(current_aug_params, split=dataset_name[-2:], image_set='training', use_gt=use_gt,
+                               train_val_split=train_val_split, val_ratio=val_ratio, split_seed=split_seed) * fold
+            logging.info(f"Adding {len(new_dataset)} samples from KITTI{dataset_name[-2:]} ({split_mode})")
         elif dataset_name == 'sceneflow':
-            clean_dataset = SceneFlowDatasets(aug_params, dstype='frames_cleanpass')
-            final_dataset = SceneFlowDatasets(aug_params, dstype='frames_finalpass')
+            clean_dataset = SceneFlowDatasets(current_aug_params, dstype='frames_cleanpass', use_gt=use_gt)
+            final_dataset = SceneFlowDatasets(current_aug_params, dstype='frames_finalpass', use_gt=use_gt)
             new_dataset = clean_dataset*fold+final_dataset*fold
             logging.info(f"Adding {len(new_dataset)} samples from SceneFlow")
         elif dataset_name == 'sintel_stereo':
-            new_dataset = SintelStereo(aug_params) * fold
+            new_dataset = SintelStereo(current_aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from Sintel Stereo")
         elif dataset_name == 'falling_things':
-            new_dataset = FallingThings(aug_params) * fold
+            new_dataset = FallingThings(current_aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from FallingThings")
         elif dataset_name.startswith('tartan_air'):
-            new_dataset = TartanAir(aug_params) * fold
+            new_dataset = TartanAir(current_aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from Tartain Air")
         elif dataset_name.startswith('carla_highres'):
-            new_dataset = CarlaHighres(aug_params) * fold
+            new_dataset = CarlaHighres(current_aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from Carla Highres")
         elif dataset_name.startswith('irs'):
-            new_dataset = IRS(aug_params) * fold
+            new_dataset = IRS(current_aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from IRS")
         elif dataset_name.startswith('crestereo'):
-            new_dataset = CreStereo(aug_params) * fold
+            new_dataset = CreStereo(current_aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from CreStereo")
         elif dataset_name.startswith('instereo2k'):
-            new_dataset = InStereo2K(aug_params) * fold
+            new_dataset = InStereo2K(current_aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from InStereo2K")
         elif dataset_name.startswith('booster'):
-            new_dataset = Booster(aug_params) * fold
+            new_dataset = Booster(current_aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from Booster")
         elif dataset_name.startswith('3dkenburns'):
-            new_dataset = ThreeDKenBurns(aug_params) * fold
+            new_dataset = ThreeDKenBurns(current_aug_params, use_gt=use_gt) * fold
             logging.info(f"Adding {len(new_dataset)} samples from 3D Ken Burns")
         elif dataset_name.startswith('vkitti2'):
-            new_dataset = VKITTI2(aug_params) * fold
-            logging.info(f"Adding {len(new_dataset)} samples from VKITTI2")
+            new_dataset = VKITTI2(current_aug_params, use_gt=use_gt,
+                                  train_val_split=train_val_split, val_ratio=val_ratio, split_seed=split_seed) * fold
+            logging.info(f"Adding {len(new_dataset)} samples from VKITTI2 ({split_mode})")
+        elif dataset_name.startswith('unsupervised') or dataset_name.startswith('unsup'):
+            root = getattr(args, "unsup_root", "./datasets/Unsupervised")
+            new_dataset = UnsupervisedStereo(aug_params=current_aug_params, root=root) * fold
+            logging.info(f"Adding {len(new_dataset)} samples from unsupervised root {root}")
 
         train_dataset = new_dataset if train_dataset is None else train_dataset + new_dataset
 
-    logging.info('Training with %d image pairs' % len(train_dataset))
+    logging.info(f'{split_mode.capitalize()} dataset with {len(train_dataset)} image pairs')
     return train_dataset
 
+
+def fetch_val_dataset(args):
+    """Convenience function to fetch validation dataset."""
+    return fetch_dataset(args, split_mode='val')

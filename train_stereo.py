@@ -19,6 +19,7 @@ from utils.utils import *
 from core.defom_stereo import DEFOMStereo
 
 from evaluate_stereo import validate_things, count_parameters
+from core.unsupervised_loss import unsupervised_loss
 import core.stereo_datasets as datasets
 
 try:
@@ -36,6 +37,58 @@ except:
             optimizer.step()
         def update(self):
             pass
+
+
+@torch.no_grad()
+def validate_unsupervised(model, val_loader, args):
+    """Validate model with unsupervised loss on validation set."""
+    model.eval()
+    total_loss = 0.0
+    total_photo = 0.0
+    total_smooth = 0.0
+    total_lr = 0.0
+    num_batches = 0
+
+    for data_blob in tqdm(val_loader, desc="Validation"):
+        image1 = data_blob["img1"].cuda()
+        image2 = data_blob["img2"].cuda()
+
+        disp_predictions = model(image1, image2, iters=args.valid_iters, scale_iters=args.scale_iters)
+
+        # normalize images to [0,1] for photometric losses
+        img1_norm = image1 / 255.0
+        img2_norm = image2 / 255.0
+        
+        flow_L_preds = disp_predictions
+        flow_R_preds = [-p for p in disp_predictions]
+        
+        loss, metrics = unsupervised_loss(
+            img1_norm, img2_norm,
+            flow_L_preds, flow_R_preds,
+            w_photo=args.unsup_w_photo,
+            w_smooth=args.unsup_w_smooth,
+            w_lr=args.unsup_w_lr,
+            gamma=args.unsup_gamma,
+            num_scales=args.unsup_num_scales,
+        )
+
+        total_loss += loss.item()
+        total_photo += metrics.get('photo', 0.0)
+        total_smooth += metrics.get('smooth', 0.0)
+        total_lr += metrics.get('lr', 0.0)
+        num_batches += 1
+
+    model.train()
+    
+    if num_batches == 0:
+        return {}
+    
+    return {
+        'val_loss': total_loss / num_batches,
+        'val_photo': total_photo / num_batches,
+        'val_smooth': total_smooth / num_batches,
+        'val_lr': total_lr / num_batches,
+    }
 
 
 def train(args):
@@ -105,7 +158,8 @@ def train(args):
             del optimizer, scheduler
             optimizer, scheduler = fetch_optimizer(args, model, start_step, checkpoint)
 
-    train_data = datasets.fetch_dataset(args)
+    # Fetch training dataset (with train split if enabled)
+    train_data = datasets.fetch_dataset(args, split_mode='train')
     if args.distributed:
         train_sampler = torch.utils.data.distributed.DistributedSampler(
             train_data,
@@ -117,6 +171,15 @@ def train(args):
     train_loader = DataLoader(dataset=train_data, batch_size=args.batch_size, shuffle=train_sampler is None,
                               num_workers=args.num_workers, pin_memory=True, drop_last=True,
                               sampler=train_sampler)
+
+    # Fetch validation dataset if train/val split is enabled
+    val_loader = None
+    if getattr(args, 'enable_train_val_split', False):
+        val_data = datasets.fetch_val_dataset(args)
+        if len(val_data) > 0:
+            val_loader = DataLoader(dataset=val_data, batch_size=args.batch_size, shuffle=False,
+                                    num_workers=args.num_workers, pin_memory=True, drop_last=False)
+            logging.info(f"Validation set loaded: {len(val_data)} samples")
 
     total_steps = start_step
     epoch = start_epoch
@@ -149,7 +212,25 @@ def train(args):
             disp_predictions = model(image1, image2, iters=args.train_iters, scale_iters=args.scale_iters)
             assert model.training
 
-            loss, metrics = sequence_loss(disp_predictions, disp_gt, valid)
+            if args.unsupervised:
+                # normalize images to [0,1] for photometric losses
+                img1_norm = image1 / 255.0
+                img2_norm = image2 / 255.0
+                # Left-to-right disparities are produced by the model; right-to-left is approximated by negating.
+                flow_L_preds = disp_predictions
+                flow_R_preds = [ -p for p in disp_predictions ]
+                loss, metrics = unsupervised_loss(
+                    img1_norm, img2_norm,
+                    flow_L_preds, flow_R_preds,
+                    w_photo=args.unsup_w_photo,
+                    w_smooth=args.unsup_w_smooth,
+                    w_lr=args.unsup_w_lr,
+                    gamma=args.unsup_gamma,
+                    num_scales=args.unsup_num_scales,
+                )
+                metrics["loss"] = loss.item()
+            else:
+                loss, metrics = sequence_loss(disp_predictions, disp_gt, valid)
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -181,7 +262,6 @@ def train(args):
                     torch.save(model_without_ddp.state_dict(), save_path)
 
                 if total_steps % args.val_freq == 0:
-
                     # visualizing training results with tensorboard
                     disp = disp_predictions[-1]
 
@@ -190,11 +270,23 @@ def train(args):
                         logger.writer.add_image("image2/{}".format(j), image2[j].data.type(torch.uint8), total_steps)
                         logger.writer.add_image("disp/{}".format(j),
                                                 (disp[j]).data.type(torch.uint8), total_steps)
-                        logger.writer.add_image("gt_disp/{}".format(j),
-                                                (disp_gt[j]).data.type(torch.uint8), total_steps)
+                        if not args.unsupervised:
+                            logger.writer.add_image("gt_disp/{}".format(j),
+                                                    (disp_gt[j]).data.type(torch.uint8), total_steps)
 
-                    results  = validate_things(model_without_ddp, args.valid_iters, args.scale_iters)
-                    logger.write_dict(results)
+                    if args.unsupervised:
+                        # Unsupervised validation
+                        if val_loader is not None:
+                            val_results = validate_unsupervised(model_without_ddp, val_loader, args)
+                            logger.write_dict(val_results)
+                            for key, val in val_results.items():
+                                logger.writer.add_scalar(f"val/{key}", val, total_steps)
+                            logging.info(f"Step {total_steps} - Val Loss: {val_results.get('val_loss', 0):.4f}")
+                    else:
+                        # Supervised validation
+                        results = validate_things(model_without_ddp, args.valid_iters, args.scale_iters)
+                        logger.write_dict(results)
+                    
                     model.train()
                     if not args.distributed: model_without_ddp.freeze_bn()
 
@@ -240,6 +332,18 @@ if __name__ == '__main__':
     parser.add_argument('--wdecay', type=float, default=.00001, help="Weight decay in optimizer.")
     parser.add_argument('--mixed_precision', action='store_true', help='use mixed precision')
     parser.add_argument('--seed', default=1234, type=int)
+    parser.add_argument('--unsupervised', action='store_true', help='use unsupervised loss instead of supervised sequence loss')
+    parser.add_argument('--unsup_root', type=str, default='./datasets/Unsupervised', help='root folder for unsupervised left/right pairs')
+    parser.add_argument('--unsup_w_photo', type=float, default=1.0, help='photometric loss weight (unsupervised)')
+    parser.add_argument('--unsup_w_smooth', type=float, default=0.01, help='smoothness loss weight (unsupervised)')
+    parser.add_argument('--unsup_w_lr', type=float, default=0.1, help='left-right consistency weight (unsupervised)')
+    parser.add_argument('--unsup_gamma', type=float, default=0.9, help='step weighting for multi-iter unsupervised loss')
+    parser.add_argument('--unsup_num_scales', type=int, default=2, help='number of scales used in unsupervised loss')
+
+    # Train/Val split parameters
+    parser.add_argument('--enable_train_val_split', action='store_true', help='Enable 4:1 train/val split for each dataset')
+    parser.add_argument('--val_ratio', type=float, default=0.2, help='Validation ratio (default 0.2 = 4:1 split)')
+    parser.add_argument('--split_seed', type=int, default=42, help='Random seed for train/val split')
 
     # log
     parser.add_argument('--num_steps', type=int, default=200000, help="length of training schedule.")
